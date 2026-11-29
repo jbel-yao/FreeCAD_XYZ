@@ -4,18 +4,20 @@ SetReferencePointAndRotate.FCMacro
 适用于 FreeCAD 1.1
 
 功能：
-- 选中一个【顶点】 -> 使用该点作为参考点
-- 选中一条【直线】 -> 使用直线的中点作为参考点
-- 选中一段【圆/圆弧】 -> 使用圆心作为参考点
-- 选中一个【面】     -> 使用面的几何中心(质心)作为参考点
+- 选中一个【顶点】 -> 使用该点作为参考点（仅平移到原点）
+- 选中一条【直线】 -> 使用直线的中点作为参考点（仅平移到原点）
+- 选中一段【圆/圆弧】 -> 使用圆心作为参考点（仅平移到原点）
+- 选中一个【面】     -> 使用面的几何中心作为原点，并把该面对齐为 XY 平面；
+                        Z 轴正方向自动指向实体所在一侧
 
 运行后：
 1. 该参考点会被显示出坐标 (X, Y, Z)
 2. 整个模型会被平移，使该参考点成为临时的全局原点 (0,0,0)
-3. 弹出一个面板，里面有绕 X / Y / Z 轴旋转的角度输入框
+3. 若选中的是面：再自动旋转，使该面落在 XY 平面，且 +Z 朝向实体侧
+4. 弹出一个面板，里面有绕 X / Y / Z 轴旋转的角度输入框，供二次微调
    —— 因为参考点已经在原点上，所以无论怎么旋转，这个点永远不会动，
       只有模型的朝向会跟着变化
-4. 面板点"确定"保留结果；点"取消"会撤销本次全部操作(平移+旋转)
+5. 面板点"确定"保留结果；点"取消"会撤销本次全部操作(平移+自动对齐+旋转)
 
 使用方法：
 1. 打开 FreeCAD -> 宏 -> 宏对话框 -> 创建新宏，粘贴本文件内容，保存
@@ -52,10 +54,90 @@ def get_global_correction(obj):
         return App.Placement()  # 出错时不做任何修正，保持原样
 
 
-def get_reference_point(selection):
+def _safe_normalize(vec):
+    """返回单位向量；长度为 0 时返回 None。"""
+    try:
+        v = App.Vector(vec)
+        if v.Length < 1e-12:
+            return None
+        return App.Vector(v).normalize()
+    except Exception:
+        return None
+
+
+def get_face_normal_local(face):
     """
-    根据当前选择，判断选中的是点/线/圆/面，返回 (参考点坐标, 类型说明文字)
-    找不到可识别的元素时返回 (None, None)
+    在 Shape 局部坐标下，取面在几何中心处的法向（单位向量）。
+    优先用 normalAt；失败时对平面退回 Surface.Axis。
+    """
+    center = face.CenterOfMass
+    try:
+        u, v = face.Surface.parameter(center)
+        n = face.normalAt(u, v)
+        n = _safe_normalize(n)
+        if n is not None:
+            return n
+    except Exception:
+        pass
+
+    try:
+        n = _safe_normalize(face.Surface.Axis)
+        if n is not None:
+            return n
+    except Exception:
+        pass
+
+    return None
+
+
+def resolve_solid_side_normal(obj, face, normal_local):
+    """
+    判断实体位于法向的哪一侧，返回“指向实体一侧”的局部单位法向。
+
+    探测策略：沿 ±法向微移，用 Shape.isInside 判断；
+    若无法判定，按 OCC 惯例（外法向朝外）取 -normal。
+    """
+    shape = getattr(obj, "Shape", None)
+    if shape is None or normal_local is None:
+        return None
+
+    center = face.CenterOfMass
+    try:
+        diag = face.BoundBox.DiagonalLength
+    except Exception:
+        diag = 1.0
+    eps = max(1e-3, diag * 1e-4)
+    tol = max(1e-6, eps * 0.1)
+
+    p_plus = center + normal_local * eps
+    p_minus = center - normal_local * eps
+
+    inside_plus = False
+    inside_minus = False
+    try:
+        inside_plus = bool(shape.isInside(p_plus, tol, True))
+        inside_minus = bool(shape.isInside(p_minus, tol, True))
+    except Exception:
+        # 探测失败时按外法向朝外处理：实体在 -normal 一侧
+        return App.Vector(-normal_local)
+
+    if inside_plus and not inside_minus:
+        return App.Vector(normal_local)
+    if inside_minus and not inside_plus:
+        return App.Vector(-normal_local)
+
+    # 双侧都在 / 都不在：退回 OCC 外法向惯例（+Z 朝向实体 = -外法向）
+    return App.Vector(-normal_local)
+
+
+def analyze_selection(selection):
+    """
+    根据当前选择分析参考点与可选的自动对齐信息。
+
+    返回 (ref_point, kind_label, solid_z_world)
+      - ref_point: 世界坐标参考点
+      - kind_label: 类型说明
+      - solid_z_world: 若选中面，则为“应对齐到全局 +Z”的世界单位向量；否则 None
     """
     for sel_obj in selection:
         obj = sel_obj.Object
@@ -67,9 +149,9 @@ def get_reference_point(selection):
             # 选中的是顶点：优先使用鼠标真实点击的世界坐标（最可靠）
             if name.startswith("Vertex"):
                 if sel_obj.PickedPoints:
-                    return sel_obj.PickedPoints[0], "点 (Vertex)"
+                    return sel_obj.PickedPoints[0], u"点 (Vertex)", None
                 point = correction.multVec(sub.Point)
-                return point, "点 (Vertex)"
+                return point, u"点 (Vertex)", None
 
             # 选中的是边：可能是直线，也可能是圆/圆弧
             if name.startswith("Edge"):
@@ -77,28 +159,44 @@ def get_reference_point(selection):
                 type_name = getattr(curve, "TypeId", str(type(curve)))
 
                 if "Circle" in type_name or "Ellipse" in type_name:
-                    # 圆 / 圆弧 -> 取圆心，并做全局坐标修正
                     center = correction.multVec(sub.Curve.Center)
-                    return center, "圆/圆弧中心 (Edge-Circle)"
+                    return center, u"圆/圆弧中心 (Edge-Circle)", None
 
                 elif "Line" in type_name:
-                    # 直线 -> 取两端点中点，并做全局坐标修正
                     p1 = sub.Vertexes[0].Point
                     p2 = sub.Vertexes[-1].Point
                     midpoint = correction.multVec((p1 + p2) * 0.5)
-                    return midpoint, "直线中点 (Edge-Line)"
+                    return midpoint, u"直线中点 (Edge-Line)", None
 
                 else:
-                    # 其他曲线类型（比如样条线），退化为质心，同样做坐标修正
                     point = correction.multVec(sub.CenterOfMass)
-                    return point, "曲线质心 (Edge-Other)"
+                    return point, u"曲线质心 (Edge-Other)", None
 
-            # 选中的是面 -> 取面的几何中心（质心），同样做坐标修正
+            # 选中的是面：中心作原点，并计算实体侧法向用于对齐 XY / +Z
             if name.startswith("Face"):
                 point = correction.multVec(sub.CenterOfMass)
-                return point, "面中心 (Face)"
+                normal_local = get_face_normal_local(sub)
+                solid_local = resolve_solid_side_normal(obj, sub, normal_local)
+                solid_world = None
+                if solid_local is not None:
+                    # 只旋转方向向量，平移部分不影响
+                    solid_world = _safe_normalize(correction.Rotation.multVec(solid_local))
+                return point, u"面中心并对齐 XY (Face)", solid_world
 
-    return None, None
+    return None, None, None
+
+
+def apply_transform_to_toplevel(doc, placement_delta):
+    """
+    对文档中所有顶层对象（无父对象、且有 Placement）左乘同一个变换。
+    返回 {obj: 变换后 Placement 副本}，供后续微调面板作为基准姿态。
+    """
+    base_placements = {}
+    for obj in doc.Objects:
+        if hasattr(obj, "Placement") and not obj.InList:
+            obj.Placement = placement_delta.multiply(obj.Placement)
+            base_placements[obj] = App.Placement(obj.Placement)
+    return base_placements
 
 
 class RefPointRotateTaskPanel:
@@ -107,21 +205,28 @@ class RefPointRotateTaskPanel:
     旋转始终围绕参考点（已被移动到全局原点）进行
     """
 
-    def __init__(self, ref_point, kind_label, base_placements):
+    def __init__(self, ref_point, kind_label, base_placements, auto_aligned):
         self.ref_point = ref_point
         self.kind_label = kind_label
-        # base_placements: dict { 对象: 平移完成后、旋转开始前的 Placement 副本 }
+        # base_placements: dict { 对象: 自动对齐完成后、二次旋转开始前的 Placement 副本 }
         self.base_placements = base_placements
+        self.auto_aligned = auto_aligned
 
         self.form = QtGui.QWidget()
         self.form.setWindowTitle(u"设置参考点并旋转")
         layout = QtGui.QVBoxLayout(self.form)
 
+        align_text = (
+            u"已自动：面中心 → 原点，该面 → XY 平面，+Z → 实体侧\n"
+            if auto_aligned else
+            u"（本次未做平面自动对齐，仅平移参考点到原点）\n"
+        )
         info_text = (
             u"选中类型：%s\n"
             u"原始坐标：X = %.3f   Y = %.3f   Z = %.3f\n"
-            u"（该点已被设为临时原点 (0,0,0)，下方旋转将始终围绕它进行）"
-            % (kind_label, ref_point.x, ref_point.y, ref_point.z)
+            u"%s"
+            u"下方可二次微调旋转；参考点保持在 (0,0,0) 不动。"
+            % (kind_label, ref_point.x, ref_point.y, ref_point.z, align_text)
         )
         info_label = QtGui.QLabel(info_text)
         info_label.setWordWrap(True)
@@ -148,6 +253,7 @@ class RefPointRotateTaskPanel:
 
         hint = QtGui.QLabel(
             u"提示：旋转顺序为先绕X、再绕Y、最后绕Z，旋转轴固定通过选中的参考点。"
+            u"选中面时已先完成自动对齐，此处仅作二次调整。"
             u"调整角度可实时预览方向，点击下方“确定”保留结果，或“取消”撤销全部操作。"
         )
         hint.setWordWrap(True)
@@ -195,7 +301,7 @@ def run():
         )
         return
 
-    ref_point, kind_label = get_reference_point(sel)
+    ref_point, kind_label, solid_z_world = analyze_selection(sel)
     if ref_point is None:
         App.Console.PrintError(
             u"未能识别选中的几何元素，请选中顶点、边(直线/圆)或面。\n"
@@ -212,20 +318,41 @@ def run():
         % (kind_label, ref_point.x, ref_point.y, ref_point.z)
     )
 
+    # 1) 平移：参考点 -> 原点
     translation = App.Vector(-ref_point.x, -ref_point.y, -ref_point.z)
+    placement_delta = App.Placement(translation, App.Rotation())
+
+    # 2) 若选中面：再旋转，使“实体侧法向”对齐到全局 +Z（该面落在 XY 平面）
+    auto_aligned = False
+    if solid_z_world is not None:
+        target_z = App.Vector(0, 0, 1)
+        # 若已几乎平行，仍构造 Rotation（长度为 0 夹角时等价于单位旋转）
+        align_rot = App.Rotation(solid_z_world, target_z)
+        placement_delta = App.Placement(App.Vector(0, 0, 0), align_rot).multiply(
+            placement_delta
+        )
+        auto_aligned = True
+        App.Console.PrintMessage(
+            u"已自动对齐：选中面 → XY 平面，+Z 指向实体侧。\n"
+        )
+    else:
+        App.Console.PrintMessage(
+            u"未选中面，仅平移参考点到原点，不做平面自动对齐。\n"
+        )
 
     doc.openTransaction(u"Set Reference Point And Rotate")
 
-    base_placements = {}
-    for obj in doc.Objects:
-        # 只处理顶层对象（没有父对象的对象），避免子对象被重复平移/旋转
-        if hasattr(obj, "Placement") and not obj.InList:
-            obj.Placement.Base = obj.Placement.Base + translation
-            base_placements[obj] = App.Placement(obj.Placement)  # 保存平移后的基准姿态
+    base_placements = apply_transform_to_toplevel(doc, placement_delta)
+    if not base_placements:
+        App.Console.PrintWarning(
+            u"未找到可变换的顶层对象（含 Placement 且无父对象）。\n"
+        )
 
     doc.recompute()
 
-    panel = RefPointRotateTaskPanel(ref_point, kind_label, base_placements)
+    panel = RefPointRotateTaskPanel(
+        ref_point, kind_label, base_placements, auto_aligned
+    )
     Gui.Control.showDialog(panel)
 
 
